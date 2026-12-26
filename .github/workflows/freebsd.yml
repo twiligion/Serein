@@ -1,0 +1,327 @@
+# FreeBSD build & release for Serein (fork-only workflow)
+#
+# GitHub Actions has no native FreeBSD runners, so the build runs inside a real
+# FreeBSD VM via vmactions/freebsd-vm. Artifacts land in the workspace through
+# the vm sync mechanism, then get uploaded and attached to a GitHub release.
+#
+# Caching (to keep Azure runner time sane):
+#  * cache-after-prepare: the VM image with all pkg dependencies is cached,
+#    so later runs skip `prepare` entirely (key covers the prepare script text).
+#  * actions/cache on .ci-cache: rustup toolchain + cargo registry + build
+#    target live inside the workspace, so they are synced into the VM and
+#    reused; cargo only rebuilds what actually changed between runs.
+
+name: FreeBSD build
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (empty = rolling freebsd-nightly)"
+        required: false
+        default: ""
+      upstream_ref:
+        description: "Build this upstream (ViceVerse-cz/Serein) git ref instead of this repo"
+        required: false
+        default: ""
+  push:
+    branches: [main, freebsd-build]
+    paths-ignore:
+      - "docs/**"
+      - "**.md"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: freebsd-${{ inputs.tag || 'nightly' }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build on FreeBSD
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      # Tag-synced build: the source comes from the upstream repository at the
+      # given ref (this workflow only lives on the fork, the code does not).
+      - name: Check out upstream ref (tag-synced build)
+        if: inputs.upstream_ref != ''
+        uses: actions/checkout@v4
+        with:
+          repository: ViceVerse-cz/Serein
+          ref: ${{ inputs.upstream_ref }}
+          persist-credentials: false
+
+      - name: Check out this repo (rolling nightly)
+        if: inputs.upstream_ref == ''
+        uses: actions/checkout@v4
+
+      - name: Restore cargo cache (rustup + registry + target, FreeBSD artifacts)
+        uses: actions/cache@v4
+        with:
+          path: .ci-cache
+          key: freebsd-cargo-v2-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            freebsd-cargo-v2-
+            freebsd-cargo-v1-
+
+      - name: Build in FreeBSD 15.2 VM
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: "15.2"
+          usesh: true
+          mem: 8192
+          # Cache the prepared VM image (all pkg deps installed) so later runs
+          # skip prepare. Suffix bump forces a refresh after changing prepare.
+          cache-after-prepare: true
+          cache-after-prepare-key-suffix: "pkgs-v1"
+          prepare: |
+            pkg update -q
+            # llvm19 provides libclang.so (needed by bindgen-sys crates).
+            # alsa-lib provides alsa.pc (cpal audio backend).
+            # GTK4 + WebKitGTK 6.0 (webkit2-gtk_60) + GStreamer + PulseAudio feed
+            # the Linux code path Serein uses for webview/audio/video on FreeBSD.
+            pkg install -y cmake ninja go pkgconf git curl nasm llvm19 alsa-lib || \
+              pkg install -y cmake ninja go pkgconf git curl nasm llvm18 alsa-lib
+            pkg install -y gtk4 webkit2-gtk_60 gstreamer1 gstreamer1-plugins-good \
+              gstreamer1-plugins-bad pulseaudio pipewire wayland dbus || \
+              pkg install -y gtk4 webkit2-gtk gstreamer1 gstreamer1-plugins-good \
+              gstreamer1-plugins-bad pulseaudio pipewire wayland dbus
+            # 16 GiB swap on the VM disk: fat rustc codegen and LTO linking
+            # need far more than the 8 GiB of VM RAM.
+            if [ ! -f /swapfile ]; then
+              dd if=/dev/zero of=/swapfile bs=1m count=16384
+              chmod 0600 /swapfile
+            fi
+            swapon /swapfile 2>/dev/null || true
+          run: |
+            set -eu
+            export LC_ALL=C
+            # When dispatching a tag-synced build, the sync workflow passes the
+            # upstream ref (e.g. v1.0.0-nightly.20261225.144); the asset and
+            # release are named after it instead of the commit sha.
+            UPSTREAM_REF="${{ inputs.upstream_ref }}"
+            # CI cache lives inside the workspace: rsynced into the VM by the
+            # vmactions sync, saved/loaded on the host by actions/cache.
+            WORK="$(pwd)"
+            CI="$WORK/.ci-cache"
+            export RUSTUP_HOME="$CI/rustup-home"
+            export CARGO_HOME="$CI/cargo-home"
+            export CARGO_TARGET_DIR="$CI/target"
+            export PATH="$CARGO_HOME/bin:$PATH"
+            # Toolchain (rustup on FreeBSD: x86_64-unknown-freebsd tier-2 host
+            # tools). Skipped entirely on cache hits.
+            if ! command -v cargo >/dev/null 2>&1 || ! cargo --version >/dev/null 2>&1; then
+              curl -fsSL https://sh.rustup.rs | RUSTUP_HOME="$RUSTUP_HOME" CARGO_HOME="$CARGO_HOME" \
+                sh -s -- -y --profile minimal --default-toolchain 1.100.1
+            fi
+            rustc --version
+            cargo --version
+
+            cd "$GITHUB_WORKSPACE" 2>/dev/null || cd "$WORK"
+            pwd
+            ls
+
+            # --- FreeBSD port shim (sed-level, mechanical cfg re-gating) -------
+            # Serein has no FreeBSD code path: its cfgs split into "linux"
+            # (GTK4/WebKit6/PulseAudio/X11) and a Windows/macOS "wry" fallback.
+            # FreeBSD is closest to Linux, so re-gate:
+            #  1) not(linux) fallbacks -> windows/macos only (never on freebsd)
+            #  2) plain linux gates -> any(linux, freebsd)
+            # .rs first (rule 1 before rule 2 keeps "not(...)" out of rule 2),
+            # then Cargo.toml target tables (no not() forms there).
+            # Cover every workspace dir with gated code: crates, apps, tools,
+            # extensions, examples (apps/desktop main.rs has many linux gates).
+            # BSD sed: "-i" takes the next token as backup suffix, so pass ''.
+            find crates apps tools extensions examples -name '*.rs' -exec sed -i '' \
+              -e 's/not(target_os = "linux")/any(target_os = "windows", target_os = "macos")/g' \
+              -e 's/target_os = "linux"/any(target_os = "linux", target_os = "freebsd")/g' {} +
+            find crates apps tools extensions examples -name 'Cargo.toml' -exec sed -i '' \
+              -e 's/target_os = "linux"/any(target_os = "linux", target_os = "freebsd")/g' {} +
+            # V4L2 ioctl request helpers take c_ulong (u64) on FreeBSD vs u32 on Linux.
+            sed -i '' \
+              -e "s/libc::_I\(O[WR]*\)::<T>(b'V' as u32, number)/libc::_I\1::<T>(b'V' as libc::c_ulong, number as libc::c_ulong)/" \
+              crates/discord-voice/src/camera/linux.rs
+            grep -rn 'target_os = "linux"' crates apps tools extensions examples --include='*.rs' | wc -l
+
+            # --- Build ---------------------------------------------------------
+            # bindgen-sys crates (wgpu/keyboard-types etc.) need libclang.
+            LIBCLANG_DIR=$(find /usr/local -name 'libclang.so.*' 2>/dev/null | head -1 | xargs dirname 2>/dev/null || true)
+            if [ -n "$LIBCLANG_DIR" ]; then
+              echo "LIBCLANG_PATH=$LIBCLANG_DIR"
+              export LIBCLANG_PATH="$LIBCLANG_DIR"
+            else
+              echo "WARNING: libclang.so.* not found under /usr/local" >&2
+            fi
+            # Limit boringssl (btls-sys) cmake parallelism: bcm.cc is a huge TU
+            # and parallel clang jobs OOM the VM.
+            export CMAKE_BUILD_PARALLEL_LEVEL=2
+            # The project ships fat LTO + codegen-units=1; that OOMs the VM at
+            # the final link. Thin LTO + wider CGUs keeps the release profile
+            # close (cross-crate inlining) while fitting in RAM + swap.
+            export CARGO_PROFILE_RELEASE_LTO=thin
+            export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+            if cargo build --release -j 2; then
+              echo "BUILD OK"
+            else
+              echo "=== BUILD FAILED: last dmesg (OOM diagnostics) ==="
+              dmesg | tail -60 || true
+              exit 1
+            fi
+            BIN="$CARGO_TARGET_DIR/release/serein"
+            ls -lh "$BIN"
+
+            # --- Package 1: FreeBSD .pkg (binary + .desktop + icons) -----------
+            # Version lives in [workspace.package] of the root Cargo.toml.
+            VERSION=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+            SHORT_SHA=$(echo "$GITHUB_SHA" | cut -c1-7)
+            if [ -n "$UPSTREAM_REF" ]; then
+              ASSET="serein-${UPSTREAM_REF}-freebsd-amd64"
+            else
+              ASSET="serein-${VERSION}-${SHORT_SHA}-freebsd-amd64"
+            fi
+            mkdir -p release-assets
+
+            STAGE="$WORK/pkgstage"
+            rm -rf "$STAGE"
+            mkdir -p "$STAGE/usr/local/bin"
+            cp "$BIN" "$STAGE/usr/local/bin/serein"
+            # Desktop integration shipped by upstream packaging/linux.
+            mkdir -p "$STAGE/usr/local/share/applications"
+            cp packaging/linux/serein.desktop "$STAGE/usr/local/share/applications/serein.desktop"
+            mkdir -p "$STAGE/usr/local/share/icons"
+            cp -R packaging/linux/hicolor "$STAGE/usr/local/share/icons/hicolor"
+            mkdir -p "$STAGE/usr/local/share/metainfo"
+            cp packaging/flatpak/cz.viceverse.serein.metainfo.xml "$STAGE/usr/local/share/metainfo/"
+            LICDIR="$STAGE/usr/local/share/licenses/serein-${VERSION}"
+            mkdir -p "$LICDIR"
+            cp LICENSE-MIT "$LICDIR/LICENSE-MIT"
+            cp LICENSE-APACHE "$LICDIR/LICENSE-APACHE"
+
+            # +MANIFEST (UCL). File sums stay empty: pkg create computes
+            # checksums, sizes and flatsize from the staged tree itself.
+            MFF="$WORK/serein.ucl"
+            {
+              echo 'name: serein'
+              echo 'origin: misc/serein'
+              echo "version: \"${VERSION}\""
+              echo 'comment: "Experimental unofficial native Discord client"'
+              echo 'maintainer: "freebsd-ci@users.noreply.github.com"'
+              echo 'www: "https://github.com/ViceVerse-cz/Serein"'
+              echo 'prefix: /usr/local'
+              echo 'abi: "*"'
+              echo 'arch: amd64'
+              echo 'categories: [ "misc", "net-im" ]'
+              echo 'licenselogic: dual'
+              echo 'licenses: [ "MIT", "Apache-2.0" ]'
+              echo 'desc: "Serein is an experimental, unofficial, native Discord client built with Rust and egui. This package was built by CI for FreeBSD."'
+              echo 'message: "Installed: /usr/local/bin/serein plus .desktop entry and hicolor icons.\nIf the GUI fails to start, install runtime deps:\n  pkg install gtk4 webkit2-gtk_60 gstreamer1 gstreamer1-plugins-good gstreamer1-plugins-bad pulseaudio"'
+              echo 'files: {'
+              ( cd "$STAGE" && find . -type f | sed 's|^\./||' | while IFS= read -r f; do
+                  echo "  \"/${f}\": \"\","
+                done )
+              echo '}'
+            } > "$MFF"
+            echo "=== +MANIFEST (first 40 lines) ==="
+            head -40 "$MFF"
+
+            pkg create -M "$MFF" -r "$STAGE" -o "$WORK/release-assets" -f tzst
+            PKGFILE=$(find "$WORK/release-assets" -maxdepth 1 -name '*.pkg' | head -1)
+            if [ -z "$PKGFILE" ]; then
+              echo "ERROR: pkg create produced no .pkg" >&2
+              exit 1
+            fi
+            mv "$PKGFILE" "$WORK/release-assets/${ASSET}.pkg"
+
+            # Smoke test in the VM itself: all runtime libs are present here,
+            # so a broken manifest/package surfaces right in the log.
+            echo "=== pkg add smoke test ==="
+            pkg add "$WORK/release-assets/${ASSET}.pkg"
+            pkg info -x serein
+            pkg info -l serein | head -8
+            test -f /usr/local/share/applications/serein.desktop
+            test -f /usr/local/share/icons/hicolor/256x256/apps/serein.png
+            pkg remove -y serein
+
+            # --- Package 2: tar.gz (binary + licenses + desktop files) ---------
+            mkdir -p "dist/$ASSET/share/applications" "dist/$ASSET/share/icons"
+            cp "$BIN" "dist/$ASSET/"
+            cp packaging/linux/serein.desktop "dist/$ASSET/share/applications/"
+            cp -R packaging/linux/hicolor "dist/$ASSET/share/icons/"
+            cp README.md LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md "dist/$ASSET/" || true
+            TMP_CPIO="$WORK/${ASSET}.cpio"
+            rm -f "$TMP_CPIO"
+            (cd dist && find "$ASSET" -print0) | sort -z | cpio -o -0 -H crc --quiet > "$TMP_CPIO"
+            test -s "$TMP_CPIO"
+            zstd -T0 -19 --rm -o "release-assets/${ASSET}.cpio.zst" "$TMP_CPIO"
+            ( cd release-assets && sha256sum "${ASSET}.tar.gz" "${ASSET}.pkg" > SHA256SUMS.txt )
+            ls -lh release-assets
+            du -sh "$CI"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: freebsd-release-assets
+          path: release-assets/*
+          if-no-files-found: error
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag || 'freebsd-nightly' }}
+          UPSTREAM_REF: ${{ inputs.upstream_ref }}
+        run: |
+          COMMON=$(cat <<'EOF'
+          **Install (pkg):**
+          `pkg add serein-*-freebsd-amd64.pkg`
+
+          The package ships `/usr/local/bin/serein`, a `.desktop` entry and
+          hicolor icons. GUI runtime deps (gtk4, webkit2-gtk_60, gstreamer1,
+          pulseaudio) must be installed separately — see the message `pkg add`
+          prints.
+
+          Verify with `SHA256SUMS.txt`.
+          EOF
+          )
+          if [ -n "$UPSTREAM_REF" ]; then
+            NOTES="FreeBSD (amd64) build of upstream [$UPSTREAM_REF](https://github.com/ViceVerse-cz/Serein/releases/tag/$UPSTREAM_REF), built automatically by tag sync.
+
+          $COMMON"
+          else
+            NOTES="FreeBSD build (amd64). Rolling nightly — rebuilt on every push; this release always holds only the latest build.
+
+          $COMMON"
+          fi
+          # The nightly is rolling: wipe old assets first so the release holds
+          # exactly one build. Tag-synced releases are created fresh.
+          if [ "$TAG" = "freebsd-nightly" ] && gh release view "$TAG" >/dev/null 2>&1; then
+            gh release view "$TAG" --json assets -q '.assets[].name' | while IFS= read -r a; do
+              [ -n "$a" ] && gh release delete-asset "$TAG" "$a" -y || true
+            done
+          fi
+          gh release create "$TAG" --title "Serein FreeBSD ($TAG)" --notes "$NOTES" \
+            || gh release edit "$TAG" --title "Serein FreeBSD ($TAG)" --notes "$NOTES"
+          gh release upload "$TAG" release-assets/* --clobber
+
+      - name: Save failed-step logs into the repo (debug)
+        # Only for own-repo builds: with an upstream checkout, origin points at
+        # ViceVerse-cz/Serein and pushing debug logs there is impossible.
+        if: failure() && inputs.upstream_ref == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mkdir -p logs
+          JOB_IDS=$(gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID/jobs" --jq '.jobs[] | select(.conclusion=="failure") | .id' || true)
+          for j in $JOB_IDS; do
+            gh api "repos/$GH_REPO/actions/jobs/$j/logs" > "logs/job-$j.log" 2>/dev/null || true
+          done
+          sleep 5
+          gh run view "$GITHUB_RUN_ID" --log-failed > logs/failed-steps.log 2>&1 || true
+          ls -lh logs
+          git config user.name "freebsd-ci-bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add logs
+          git commit -m "ci: debug logs for run $GITHUB_RUN_ID [skip ci]"
+          git push
