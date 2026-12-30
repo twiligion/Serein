@@ -252,10 +252,10 @@ jobs:
             cp README.md LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md "dist/$ASSET/" || true
             TMP_CPIO="$WORK/${ASSET}.cpio"
             rm -f "$TMP_CPIO"
-            (cd dist && find "$ASSET" -print0) | sort -z | cpio -o -0 -H crc --quiet > "$TMP_CPIO"
+            (cd dist && find "$ASSET" -print0 | sort -z | cpio -o -0 -H odc --quiet) > "$TMP_CPIO"
             test -s "$TMP_CPIO"
             zstd -T0 -19 --rm -o "release-assets/${ASSET}.cpio.zst" "$TMP_CPIO"
-            ( cd release-assets && sha256sum "${ASSET}.tar.gz" "${ASSET}.pkg" > SHA256SUMS.txt )
+            ( cd release-assets && sha256sum "${ASSET}.cpio.zst" "${ASSET}.pkg" > SHA256SUMS.txt )
             ls -lh release-assets
             du -sh "$CI"
 
